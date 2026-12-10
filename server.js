@@ -366,7 +366,9 @@ async function executeTool(name, args = {}) {
     const matches = products.filter(p => p.title?.toLowerCase().includes(q) || p.variants?.some(v => v.sku?.toLowerCase().includes(q)));
     if (!matches.length) return { message: `No wines found matching "${args.search}".` };
     return matches.map(p => ({
-      id: p.id, title: p.title, subtitle: p.subTitle, wine_type: p.wine?.type,
+      id: p.id, title: p.title, subtitle: p.subTitle, wine_type: p.wine?.type, type: p.type,
+      department: p.department ? (p.department.title || p.department.code || null) : null,
+      department_code: p.department?.code || null,
       admin_status: p.adminStatus, web_status: p.webStatus, price: dollars(p.variants?.[0]?.price || 0),
       variants: p.variants.map(v => ({
         sku: v.sku, price: dollars(v.price), has_inventory: v.hasInventory,
@@ -592,7 +594,7 @@ async function executeTool(name, args = {}) {
         tip:           dollars(o.tipTotal || 0),
         total_after_tip: dollars(o.totalAfterTip ?? o.total),
         item_count:    o.items?.length || 0,
-        items:         (o.items || []).map(i => ({ title: i.productTitle, sku: i.sku, type: i.type, qty: i.quantity, qty_fulfilled: i.quantityFulfilled, location: LOCATION_NAMES[i.inventoryLocationId] || i.inventoryLocationId || undefined, price: dollars(i.price), original_price: dollars(i.originalPrice ?? i.price) })),
+        items:         (o.items || []).map(i => ({ title: i.productTitle, sku: i.sku, type: i.type, department_code: i.departmentCode || null, product_id: i.productId, qty: i.quantity, qty_fulfilled: i.quantityFulfilled, location: LOCATION_NAMES[i.inventoryLocationId] || i.inventoryLocationId || undefined, price: dollars(i.price), original_price: dollars(i.originalPrice ?? i.price) })),
         fulfillment:   o.fulfillmentStatus,
         fulfilled_date: fulfilledAt(o) || undefined,
         fulfilled_date_pacific: pacificDay(fulfilledAt(o)) || undefined,
