@@ -195,9 +195,33 @@ const customerCache = new Map();
 async function getCustomerById(id) {
   if (customerCache.has(id)) return customerCache.get(id);
   let c = null;
-  try { c = await c7Get(`/customer/${encodeURIComponent(id)}`); } catch { c = null; }
+  try { c = await c7Get(`/customer/${encodeURIComponent(id)}`); } catch { return null; } // don't cache a failed read
   customerCache.set(id, c);
   return c;
+}
+
+// An order's customer name. POS orders usually have no billTo/shipTo, so the
+// name has to come from the order's embedded customer or the customer record.
+function personName(p) { return `${p?.firstName || ""} ${p?.lastName || ""}`.trim(); }
+function inlineOrderName(o) { return personName(o.customer) || personName(o.billTo) || personName(o.shipTo); }
+const NAME_LOOKUP_ONE_BY_ONE = 25; // more missing names than this: read every customer once (cached 10 min)
+async function fillOrderNames(orders) {
+  const names = new Map(orders.map(o => [o, inlineOrderName(o)]));
+  const missing = [...new Set(orders.filter(o => !names.get(o) && o.customerId).map(o => o.customerId))];
+  if (missing.length) {
+    const byId = {};
+    if (missing.length > NAME_LOOKUP_ONE_BY_ONE) {
+      for (const c of await getAllCustomers()) byId[c.id] = c;
+    }
+    const todo = missing.filter(id => !byId[id]);
+    for (let i = 0; i < todo.length; i += 5) {
+      const batch = todo.slice(i, i + 5);
+      const found = await Promise.all(batch.map(getCustomerById));
+      batch.forEach((id, k) => { byId[id] = found[k]; });
+    }
+    for (const o of orders) if (!names.get(o) && o.customerId) names.set(o, personName(byId[o.customerId]));
+  }
+  return names;
 }
 
 // ── Tool definitions ──────────────────────────────────────────────────────────
@@ -282,9 +306,10 @@ const TOOLS = [
   },
   {
     name: "get_customers",
-    description: "Look up customers by name or email, or find every customer with a given tag, group or custom field (e.g. tag 'Founders Club', custom field 'Import Source'). Returns contact info, club status, lifetime value, order history, tags, groups and custom fields. Use list_fields=true to see which tags, groups and custom fields exist.",
+    description: "Look up customers by name, email or customer ID, or find every customer with a given tag, group or custom field (e.g. tag 'Founders Club', custom field 'Import Source'). Returns contact info, club status, lifetime value, order history, tags, groups and custom fields. Use list_fields=true to see which tags, groups and custom fields exist.",
     inputSchema: { type: "object", properties: {
       search:       { type: "string", description: "Name or email to search for (optional when filtering by tag or custom field)" },
+      customer_id:  { type: "string", description: "Look up one customer by Commerce7 customer ID (exact), e.g. the customer_id on an order" },
       tag:          { type: "string", description: "Only customers with a tag or group whose name contains this, case-insensitive (e.g. 'Founders')" },
       custom_field: { type: "string", description: "Only customers with this custom field filled in. Matches the field name loosely: 'Import Source', 'import-source' and 'importSource' are the same." },
       custom_value: { type: "string", description: "With custom_field: only customers whose value contains this, case-insensitive" },
@@ -565,17 +590,22 @@ async function executeTool(name, args = {}) {
       orders = d.orders || [];
     }
     if (customer_name) {
+      // POS orders often carry no name of their own, so also match customers C7 finds by that name.
       const q = customer_name.toLowerCase();
+      const ids = new Set(((await c7Get(`/customer?q=${encodeURIComponent(customer_name)}&limit=50`).catch(() => ({}))).customers || []).map(c => c.id));
       orders = orders.filter(o => {
-        const fn = (o.shipTo?.firstName || o.billTo?.firstName || "").toLowerCase();
-        const ln = (o.shipTo?.lastName || o.billTo?.lastName || "").toLowerCase();
-        return fn.includes(q) || ln.includes(q) || `${fn} ${ln}`.includes(q);
+        if (o.customerId && ids.has(o.customerId)) return true;
+        return [o.customer, o.billTo, o.shipTo].some(p => {
+          const fn = (p?.firstName || "").toLowerCase(), ln = (p?.lastName || "").toLowerCase();
+          return (fn && fn.includes(q)) || (ln && ln.includes(q)) || (fn && ln && `${fn} ${ln}`.includes(q));
+        });
       });
     }
     const sortKey = byFulfilled ? (o => fulfilledAt(o) || "") : (o => o.orderPaidDate || "");
     orders.sort((a, b) => sortKey(b).localeCompare(sortKey(a)));
     const matched = orders.length;
     orders = orders.slice(0, cap);
+    const names = await fillOrderNames(orders);
     return {
       total_matching: matched,
       returned: orders.length,
@@ -587,7 +617,8 @@ async function executeTool(name, args = {}) {
         date_pacific:  pacificDay(o.orderPaidDate),
         channel:       o.channel,
         pos_profile:   o.posProfile?.title || o.posProfile?.name || undefined,
-        customer:      `${o.shipTo?.firstName || o.billTo?.firstName || ""} ${o.shipTo?.lastName || o.billTo?.lastName || ""}`.trim(),
+        customer:      names.get(o) || "",
+        ship_to:       (personName(o.shipTo) && personName(o.shipTo) !== names.get(o)) ? personName(o.shipTo) : undefined,
         subtotal:      dollars(o.subTotal),
         tax:           dollars(o.taxTotal || 0),
         total:         dollars(o.total),
@@ -661,7 +692,7 @@ async function executeTool(name, args = {}) {
 
   // ── get_customers ──────────────────────────────────────────────────────────
   if (name === "get_customers") {
-    const { search, tag, custom_field, custom_value, list_fields = false, limit = 10 } = args;
+    const { search, customer_id, tag, custom_field, custom_value, list_fields = false, limit = 10 } = args;
     const cap = Math.max(1, Math.min(limit, 200));
 
     // Which tags, groups and custom fields exist, across every customer.
@@ -682,10 +713,13 @@ async function executeTool(name, args = {}) {
       return { customers_scanned: all.length, tags: byCount(tags), groups: byCount(groups), custom_fields: fields };
     }
 
-    if (!search && !tag && !custom_field) throw new Error("Give search, tag or custom_field (or list_fields=true).");
+    if (!search && !customer_id && !tag && !custom_field) throw new Error("Give search, customer_id, tag or custom_field (or list_fields=true).");
     const filtering = !!(tag || custom_field);
     let customers, total;
-    if (search && !filtering) {
+    if (customer_id) {
+      const c = await getCustomerById(customer_id);
+      customers = c ? [c] : []; total = customers.length;
+    } else if (search && !filtering) {
       const d = await c7Get(`/customer?q=${encodeURIComponent(search)}&limit=${Math.min(cap, 50)}`);
       customers = d.customers || []; total = d.total;
     } else {
